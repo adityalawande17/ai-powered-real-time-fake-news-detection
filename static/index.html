@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Claim check</title>
+<style>
+:root{--bg:#f3f5f8;--ink:#17202e;--mute:#5d6878;--line:#d5dbe4;--card:#fff;--real:#14715f;--fake:#b3261e;--unv:#9a6200}
+@media (prefers-color-scheme:dark){:root{--bg:#0f141c;--ink:#e8ecf2;--mute:#9aa6b8;--line:#2a3342;--card:#171e29;--real:#4fc3a8;--fake:#ff8a80;--unv:#f0b44c}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "IBM Plex Sans","Segoe UI",system-ui,sans-serif}
+main{max-width:760px;margin:0 auto;padding:40px 20px 64px}
+h1{font-size:1.6rem;margin:0 0 4px;letter-spacing:-.01em}
+.sub{color:var(--mute);margin:0 0 24px}
+textarea{width:100%;min-height:150px;padding:14px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font:inherit;resize:vertical}
+textarea:focus,button:focus-visible,a:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
+button{margin-top:12px;padding:10px 20px;border:0;border-radius:6px;background:var(--ink);color:var(--bg);font:inherit;font-weight:600;cursor:pointer}
+button:disabled{opacity:.5;cursor:wait}
+#err{color:var(--fake);margin-top:12px}
+#out{margin-top:36px}
+.verdict{font-size:3.4rem;font-weight:700;line-height:1;letter-spacing:-.02em;margin:0}
+.Real{color:var(--real)}.Fake{color:var(--fake)}.Unverifiable{color:var(--unv)}
+.bar{height:6px;background:var(--line);border-radius:3px;margin:14px 0 4px;overflow:hidden}
+.bar i{display:block;height:100%;background:currentColor}
+.meta{color:var(--mute);font-size:.9rem}
+h2{font-size:1.05rem;margin:32px 0 8px}
+.claim{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:14px;margin-bottom:10px}
+.claim p{margin:0 0 6px;font-weight:600}
+.claim ul{margin:0;padding-left:18px;color:var(--mute);font-size:.92rem}
+.claim a{color:var(--ink)}
+.scores{display:flex;gap:20px;flex-wrap:wrap;color:var(--mute);font-size:.92rem}
+</style>
+</head>
+<body>
+<main>
+  <h1>Claim check</h1>
+  <p class="sub">Paste a news article, post, or claim. It is checked against live fact-checkers.</p>
+  <textarea id="t" maxlength="5000" aria-label="Text to verify"></textarea>
+  <button id="go">Check this text</button>
+  <div id="err" role="alert"></div>
+  <div id="out" hidden>
+    <p class="verdict" id="v"></p>
+    <div class="bar"><i id="b"></i></div>
+    <div class="meta" id="m"></div>
+    <h2>Why</h2><p id="ex"></p>
+    <div class="scores" id="sc"></div>
+    <h2>Claims checked</h2><div id="cl"></div>
+  </div>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
+$("go").onclick=async()=>{
+  const btn=$("go");$("err").textContent="";
+  const text=$("t").value.trim();
+  if(text.length<10){$("err").textContent="Enter at least 10 characters.";return}
+  btn.disabled=true;btn.textContent="Checking...";
+  try{
+    const r=await fetch("/api/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text})});
+    const d=await r.json();
+    if(!r.ok)throw new Error(typeof d.detail==="string"?d.detail:"Check your input and try again.");
+    const v=$("v");v.textContent=d.verdict;v.className="verdict "+d.verdict;
+    $("b").parentElement.className="bar "+d.verdict;$("b").style.width=d.confidence+"%";
+    $("m").textContent="Fused score "+d.confidence+"/100 (higher = more likely true)";
+    $("ex").textContent=d.explanation;
+    const s=$("sc");s.replaceChildren(
+      el("span","AI credibility "+d.llm.credibility),el("span","Bias "+d.llm.bias),
+      el("span","Sensationalism "+d.llm.sensationalism),el("span","Factuality "+d.llm.factuality),
+      el("span","Fact-check "+(d.fact_check_score==null?"none found":d.fact_check_score)));
+    const cl=$("cl");cl.replaceChildren();
+    d.claims.forEach(c=>{
+      const box=el("div",null,"claim");box.append(el("p",c.claim));
+      const ul=el("ul");
+      if(c.reviews.length)c.reviews.forEach(x=>{
+        const li=el("li");const a=el("a",x.publisher+": "+x.rating);a.href=x.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);ul.append(li)});
+      else ul.append(el("li",c.error?"Fact-check lookup failed.":"No published fact-check found."));
+      box.append(ul);cl.append(box)});
+    $("out").hidden=false;
+  }catch(e){$("err").textContent=e.message}
+  btn.disabled=false;btn.textContent="Check this text";
+};
+</script>
+</body>
+</html>
