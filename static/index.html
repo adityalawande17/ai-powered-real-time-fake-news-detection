@@ -19,7 +19,7 @@ button:disabled{opacity:.5;cursor:wait}
 #err{color:var(--fake);margin-top:12px}
 #out{margin-top:36px}
 .verdict{font-size:3.4rem;font-weight:700;line-height:1;letter-spacing:-.02em;margin:0}
-.Real{color:var(--real)}.Fake{color:var(--fake)}.Unverifiable{color:var(--unv)}
+.Supported{color:var(--real)}.Refuted{color:var(--fake)}.uncertain{color:var(--unv)}
 .bar{height:6px;background:var(--line);border-radius:3px;margin:14px 0 4px;overflow:hidden}
 .bar i{display:block;height:100%;background:currentColor}
 .meta{color:var(--mute);font-size:.9rem}
@@ -34,14 +34,13 @@ h2{font-size:1.05rem;margin:32px 0 8px}
 <body>
 <main>
   <h1>Claim check</h1>
-  <p class="sub">Paste a news article, post, or claim. It is checked against live fact-checkers.</p>
+  <p class="sub">Paste a news article, post, or claim to search fact-checks and, when needed, web sources.</p>
   <textarea id="t" maxlength="5000" aria-label="Text to verify"></textarea>
   <button id="go">Check this text</button>
   <div id="err" role="alert"></div>
   <div id="out" hidden>
     <p class="verdict" id="v"></p>
-    <div class="bar"><i id="b"></i></div>
-    <div class="meta" id="m"></div>
+    <div class="meta">The summary reflects published fact-checks. Web assessments appear separately under each claim.</div>
     <h2>Why</h2><p id="ex"></p>
     <div class="scores" id="sc"></div>
     <h2>Claims checked</h2><div id="cl"></div>
@@ -50,8 +49,26 @@ h2{font-size:1.05rem;margin:32px 0 8px}
 <script>
 const $=id=>document.getElementById(id);
 function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
+function addSearchSuggestions(container,html){
+  if(typeof html!=="string"||!html)return false;
+  const doc=new DOMParser().parseFromString(html,"text/html");
+  const allowed=new Set(["DIV","SPAN","A","STYLE","P","BR"]);
+  for(const n of doc.querySelectorAll("head *, body *")){
+    if(!allowed.has(n.tagName))return false;
+    for(const attr of n.attributes){
+      const name=attr.name.toLowerCase(), value=attr.value;
+      if(!["class","id","style","href","target","rel","aria-label","title"].includes(name))return false;
+      if(name==="href"&&!/^https:\/\//i.test(value))return false;
+      if(name==="style"&&/url\s*\(|@import|expression\s*\(/i.test(value))return false;
+    }
+    if(n.tagName==="STYLE"&&/url\s*\(|@import|expression\s*\(/i.test(n.textContent))return false;
+  }
+  // Shadow DOM prevents Google's widget styles from affecting the rest of the page.
+  const host=el("div");container.append(host);host.attachShadow({mode:"open"}).innerHTML=html;
+  return true;
+}
 $("go").onclick=async()=>{
-  const btn=$("go");$("err").textContent="";
+  const btn=$("go");$("err").textContent="";$("out").hidden=true;
   const text=$("t").value.trim();
   if(text.length<10){$("err").textContent="Enter at least 10 characters.";return}
   btn.disabled=true;btn.textContent="Checking...";
@@ -59,22 +76,32 @@ $("go").onclick=async()=>{
     const r=await fetch("/api/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text})});
     const d=await r.json();
     if(!r.ok)throw new Error(typeof d.detail==="string"?d.detail:"Check your input and try again.");
-    const v=$("v");v.textContent=d.verdict;v.className="verdict "+d.verdict;
-    $("b").parentElement.className="bar "+d.verdict;$("b").style.width=d.confidence+"%";
-    $("m").textContent="Fused score "+d.confidence+"/100 (higher = more likely true)";
+    const v=$("v");v.textContent=d.verdict;v.className="verdict "+(["Supported","Refuted"].includes(d.verdict)?d.verdict:"uncertain");
     $("ex").textContent=d.explanation;
     const s=$("sc");s.replaceChildren(
-      el("span","AI credibility "+d.llm.credibility),el("span","Bias "+d.llm.bias),
-      el("span","Sensationalism "+d.llm.sensationalism),el("span","Factuality "+d.llm.factuality),
-      el("span","Fact-check "+(d.fact_check_score==null?"none found":d.fact_check_score)));
+      el("span","AI language observations: Bias "+d.llm.bias),
+      el("span","Sensationalism "+d.llm.sensationalism));
     const cl=$("cl");cl.replaceChildren();
     d.claims.forEach(c=>{
       const box=el("div",null,"claim");box.append(el("p",c.claim));
+      box.append(el("div","Fact-check verdict: "+(c.verdict==="INSUFFICIENT"?"Insufficient evidence":c.verdict==="SUPPORTED"?"Supported":"Refuted")));
       const ul=el("ul");
       if(c.reviews.length)c.reviews.forEach(x=>{
-        const li=el("li");const a=el("a",x.publisher+": "+x.rating);a.href=x.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);ul.append(li)});
+        const li=el("li");const a=el("a",x.publisher+": "+(x.rating||"No rating"));a.href=x.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);li.append(document.createTextNode(" — Reviewed claim: "+x.reviewed_claim+" ("+(x.assessment==="INSUFFICIENT"?"not conclusive":x.assessment.toLowerCase())+")"));ul.append(li)});
       else ul.append(el("li",c.error?"Fact-check lookup failed.":"No published fact-check found."));
-      box.append(ul);cl.append(box)});
+      box.append(ul);
+      if(c.web?.status==="ok"){
+        const web=el("div");
+        if(addSearchSuggestions(web,c.web.suggestions)){
+          web.prepend(el("h3","Web assessment"));
+          const answer=el("p",c.web.answer);answer.style.whiteSpace="pre-wrap";web.insertBefore(answer,web.lastChild);
+          const links=el("ul");c.web.sources.forEach(source=>{
+            const li=el("li"),a=el("a",source.title);a.href=source.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);links.append(li)
+          });web.insertBefore(links,web.lastChild);
+        }else web.replaceChildren(el("p","Web assessment could not be displayed safely."));
+        box.append(web);
+      }else if(c.web?.status==="unavailable")box.append(el("p",c.web.reason));
+      cl.append(box)});
     $("out").hidden=false;
   }catch(e){$("err").textContent=e.message}
   btn.disabled=false;btn.textContent="Check this text";

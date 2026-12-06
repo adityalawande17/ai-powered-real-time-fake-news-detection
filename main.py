@@ -1,5 +1,4 @@
-"""Real-time fake news verifier - core loop:
-preprocess -> claim extraction -> LLM analysis -> live fact-check -> fusion -> verdict."""
+"""Extract claims and assess matching published fact-checks."""
 import asyncio, json, os, re
 import httpx
 from dotenv import load_dotenv
@@ -14,16 +13,6 @@ MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
 GEMINI_URL = f"https://generativelanguage.googleapis.com/v1beta/models/{MODEL}:generateContent"
 FC_URL = "https://factchecktools.googleapis.com/v1alpha1/claims:search"
 
-# Fusion settings (tune these in your report)
-W_LLM, W_FC = 0.4, 0.6
-REAL_AT, FAKE_AT = 70, 35
-
-try:  # Phase 1: NLTK sentence tokenizer (falls back to regex if data is unavailable)
-    import nltk
-    nltk.download("punkt_tab", quiet=True)
-except Exception:
-    nltk = None
-
 app = FastAPI(title="Fake News Verifier")
 
 
@@ -33,7 +22,6 @@ class VerifyIn(BaseModel):
 
 # ---------- Phase 1: preprocessing ----------
 def preprocess(text: str):
-    text = re.sub(r"https?://\S+", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     try:
         from nltk.tokenize import sent_tokenize
@@ -83,18 +71,6 @@ async def llm_analyse(client, text: str, claims: list[str]) -> dict:
 
 
 # ---------- Phase 4: live fact-check ----------
-def rating_score(rating: str):
-    r = rating.lower()
-    if any(w in r for w in ("mixture", "mixed", "mostly", "half", "partly", "partial", "context", "unproven", "unclear")):
-        return 50
-    if any(w in r for w in ("false", "fake", "incorrect", "pants on fire", "misleading", "hoax", "scam",
-                            "fabricated", "not true", "wrong", "satire")):
-        return 0
-    if any(w in r for w in ("true", "correct", "accurate", "legit", "real")):
-        return 100
-    return None
-
-
 async def fact_check(client, claim: str) -> dict:
     try:
         r = await client.get(FC_URL, params={"query": claim[:250], "key": FC_KEY, "pageSize": 5}, timeout=20)
@@ -102,61 +78,126 @@ async def fact_check(client, claim: str) -> dict:
         reviews = []
         for c in r.json().get("claims", []):
             for rv in c.get("claimReview", []):
-                s = rating_score(rv.get("textualRating", ""))
-                if s is not None and rv.get("url", "").startswith("http"):
+                if c.get("text") and rv.get("url", "").startswith(("https://", "http://")):
                     reviews.append({"publisher": rv.get("publisher", {}).get("name", "Unknown"),
-                                    "rating": rv.get("textualRating", ""), "url": rv["url"], "score": s})
+                                    "rating": rv.get("textualRating", ""), "url": rv["url"],
+                                    "reviewed_claim": c["text"], "title": rv.get("title", ""),
+                                    "date": rv.get("reviewDate", "")})
         reviews = reviews[:3]
-        score = sum(x["score"] for x in reviews) / len(reviews) if reviews else None
-        return {"claim": claim, "score": score, "reviews": reviews, "error": None}
+        return {"claim": claim, "reviews": reviews, "error": None}
     except Exception as e:
-        return {"claim": claim, "score": None, "reviews": [], "error": type(e).__name__}
+        return {"claim": claim, "reviews": [], "error": type(e).__name__}
 
 
 # ---------- Phases 7-8: fusion + verdict ----------
-def fuse(llm_score: int, fc_results: list[dict]):
-    scores = [x["score"] for x in fc_results if x["score"] is not None]
-    fc = sum(scores) / len(scores) if scores else None
-    fused = W_LLM * llm_score + W_FC * fc if fc is not None else float(llm_score)
-    if fused >= REAL_AT:
-        verdict = "Real" if fc is not None else "Unverifiable"  # no live evidence -> never "Real"
-    elif fused <= FAKE_AT:
-        verdict = "Fake"
-    else:
-        verdict = "Unverifiable"
-    return round(fused), fc, verdict
+async def assess_review(client, claim: str, review: dict) -> str:
+    """Assess the reviewed claim and rating together; uncertain matches do not count."""
+    p = (GUARD + "Compare the user's claim with the reviewed claim and its rating. "
+         "Use only the supplied review metadata, not outside knowledge. Check names, dates, "
+         "numbers, context and negation. A similar topic is not enough. Only if the reviewed "
+         "claim expresses the same assertion and the rating clearly resolves it, return "
+         'SUPPORTED or REFUTED. Otherwise return INSUFFICIENT, including mixed, unproven, '
+         'ambiguous or conflicting ratings. Return JSON: {"assessment":"SUPPORTED|REFUTED|INSUFFICIENT"}.\n'
+         "<<<CONTENT>>>\n" + json.dumps({"claim": claim, "review": review}, ensure_ascii=False) +
+         "\n<<<CONTENT>>>")
+    try:
+        result = await gemini_json(client, p)
+        value = result.get("assessment")
+        return value if value in ("SUPPORTED", "REFUTED") else "INSUFFICIENT"
+    except (httpx.HTTPError, KeyError, ValueError, TypeError):
+        return "INSUFFICIENT"
 
 
-def explain(verdict, llm, fc_results, fc):
-    parts = [llm["reasoning"]]
-    n = sum(1 for x in fc_results if x["score"] is not None)
-    if n:
-        parts.append(f"Published fact-checks were found for {n} of {len(fc_results)} claims "
-                     f"(average support {round(fc)}/100).")
-    else:
-        parts.append("No published fact-check matched these claims, so the verdict rests on the AI "
-                     "assessment alone and cannot be marked Real.")
-    return " ".join(p for p in parts if p)
+async def search_web_evidence(client, claim: str) -> dict:
+    """Return Google's grounded assessment for display, not for rating fusion."""
+    prompt = (GUARD + "Search the web to assess the following factual claim. Start with "
+              "Supported, Refuted, or Insufficient evidence, then explain briefly using "
+              "reliable sources. Check dates, names, numbers and context; state uncertainty "
+              "or conflicting reporting. Do not assume a claim is false because a fact-check "
+              "was not found. Cite the sources used.\n<<<CONTENT>>>\n" + claim + "\n<<<CONTENT>>>")
+    body = {"contents": [{"parts": [{"text": prompt}]}],
+            "tools": [{"google_search": {}}], "generationConfig": {"temperature": 0.2}}
+    try:
+        response = await client.post(GEMINI_URL, headers={"x-goog-api-key": GEMINI_KEY},
+                                     json=body, timeout=60)
+        response.raise_for_status()
+        candidate = response.json()["candidates"][0]
+        parts = candidate["content"]["parts"]
+        answer = "".join(p.get("text", "") for p in parts if not p.get("thought")).strip()
+        metadata = candidate.get("groundingMetadata") or {}
+        chunks = metadata.get("groundingChunks") or []
+        supports = metadata.get("groundingSupports") or []
+        suggestions = (metadata.get("searchEntryPoint") or {}).get("renderedContent", "")
+        sources = []
+        for support in supports:
+            segment = support.get("segment") or {}
+            for index in support.get("groundingChunkIndices") or []:
+                if not isinstance(index, int) or isinstance(index, bool) or not 0 <= index < len(chunks):
+                    continue
+                web = chunks[index].get("web") or {}
+                url = web.get("uri", "")
+                if isinstance(url, str) and url.startswith(("https://", "http://")):
+                    item = {"url": url, "title": web.get("title") or "Source",
+                            "end_index": segment.get("endIndex")}
+                    if item not in sources:
+                        sources.append(item)
+        if not answer or not sources or not suggestions:
+            return {"status": "unavailable", "reason": "Search did not return a cited assessment with search suggestions."}
+        return {"status": "ok", "answer": answer, "sources": sources, "suggestions": suggestions}
+    except httpx.HTTPStatusError as exc:
+        if exc.response.status_code == 429:
+            return {"status": "unavailable", "reason": "Web search quota or rate limit reached. Check Gemini usage and try again later."}
+        return {"status": "unavailable", "reason": "Web search failed or is unavailable for this model or account."}
+    except (httpx.HTTPError, KeyError, IndexError, ValueError, TypeError, AttributeError):
+        return {"status": "unavailable", "reason": "Web search failed or is unavailable for this model or account."}
+
+
+def summarize_claim(results: list[str]) -> str:
+    decisive = set(results) & {"SUPPORTED", "REFUTED"}
+    return decisive.pop() if len(decisive) == 1 else "INSUFFICIENT"
+
+
+def overall_verdict(results: list[dict]) -> str:
+    verdicts = [result["verdict"] for result in results]
+    if verdicts and all(v == "SUPPORTED" for v in verdicts):
+        return "Supported"
+    if verdicts and all(v == "REFUTED" for v in verdicts):
+        return "Refuted"
+    if "SUPPORTED" in verdicts or "REFUTED" in verdicts:
+        return "Mixed findings"
+    return "Insufficient evidence"
 
 
 @app.post("/api/verify")
 async def verify(body: VerifyIn):
     if not GEMINI_KEY or not FC_KEY:
         raise HTTPException(500, "Set GEMINI_API_KEY and FACTCHECK_API_KEY in the .env file.")
-    text, sents = preprocess(body.text)
+    text, _ = preprocess(body.text)
     try:
         async with httpx.AsyncClient() as client:
-            claims = await extract_claims(client, text) or sents[:3] or [text[:250]]
+            claims = await extract_claims(client, text)
             llm, *fcs = await asyncio.gather(llm_analyse(client, text, claims),
                                              *[fact_check(client, c) for c in claims])
+            for fc in fcs:
+                assessments = await asyncio.gather(*[assess_review(client, fc["claim"], r) for r in fc["reviews"]])
+                for review, assessment in zip(fc["reviews"], assessments):
+                    review["assessment"] = assessment
+                fc["verdict"] = summarize_claim(assessments)
+            # Search only when fact-check reviews are inconclusive. Keep Google's
+            # complete grounded answer separate from the fact-check verdict.
+            async def add_web_result(fc):
+                fc["web"] = await search_web_evidence(client, fc["claim"]) if fc["verdict"] == "INSUFFICIENT" else {"status": "not_needed"}
+            await asyncio.gather(*(add_web_result(fc) for fc in fcs))
     except httpx.HTTPStatusError as e:
         raise HTTPException(502, f"Gemini API error ({e.response.status_code}). Check your key and quota.")
     except (httpx.HTTPError, KeyError, ValueError):
         raise HTTPException(502, "Could not get a valid response from Gemini. Try again.")
-    score, fc, verdict = fuse(llm["credibility"], fcs)
-    return {"verdict": verdict, "confidence": score, "claims": fcs, "llm": llm,
-            "fact_check_score": None if fc is None else round(fc),
-            "explanation": explain(verdict, llm, fcs, fc),
+    verdict = overall_verdict(fcs)
+    explanation = ("No checkable factual claims were identified." if not claims else
+                   "Fact-check verdicts use matching published reviews. When these are inconclusive, "
+                   "a separate web assessment may provide additional sources and context.")
+    return {"verdict": verdict, "claims": fcs, "llm": llm,
+            "explanation": explanation,
             "fact_check_errors": any(x["error"] for x in fcs)}
 
 
