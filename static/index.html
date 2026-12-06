@@ -12,6 +12,11 @@ body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "IBM Plex San
 main{max-width:760px;margin:0 auto;padding:40px 20px 64px}
 h1{font-size:1.6rem;margin:0 0 4px;letter-spacing:-.01em}
 .sub{color:var(--mute);margin:0 0 24px}
+.mode{display:flex;align-items:center;gap:10px;font-weight:600;margin-bottom:4px}
+.mode input{appearance:none;width:44px;height:24px;border-radius:12px;background:var(--line);position:relative;cursor:pointer;flex:none}
+.mode input::after{content:"";position:absolute;left:3px;top:3px;width:18px;height:18px;border-radius:50%;background:var(--card);transition:transform .15s}
+.mode input:checked{background:var(--real)}.mode input:checked::after{transform:translateX(20px)}
+.mode input:focus-visible{outline:3px solid var(--ink);outline-offset:2px}.mode input:disabled{opacity:.6;cursor:wait}
 textarea{width:100%;min-height:150px;padding:14px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font:inherit;resize:vertical}
 textarea:focus,button:focus-visible,a:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
 button{margin-top:12px;padding:10px 20px;border:0;border-radius:6px;background:var(--ink);color:var(--bg);font:inherit;font-weight:600;cursor:pointer}
@@ -35,8 +40,11 @@ h2{font-size:1.05rem;margin:32px 0 8px}
 <main>
   <h1>Claim check</h1>
   <p class="sub">Paste a news article, post, or claim to search fact-checks and, when needed, web sources.</p>
+  <label class="mode" for="lowcost"><input type="checkbox" role="switch" id="lowcost" checked disabled> Low-cost mode</label>
+  <p class="meta" id="modehelp">Low-cost mode checks up to one claim and three sources. Other statements in an article may not be checked.</p>
   <textarea id="t" maxlength="5000" aria-label="Text to verify"></textarea>
-  <button id="go">Check this text</button>
+  <button id="go" disabled>Check this text</button>
+  <div id="loading" role="status" aria-live="polite"></div>
   <div id="err" role="alert"></div>
   <div id="out" hidden>
     <p class="verdict" id="v"></p>
@@ -49,6 +57,20 @@ h2{font-size:1.05rem;margin:32px 0 8px}
 <script>
 const $=id=>document.getElementById(id);
 function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
+function updateModeHelp(){
+  $("modehelp").textContent=$("lowcost").checked
+    ? "Low-cost mode checks up to one claim and three sources. Other statements in an article may not be checked."
+    : "Standard mode checks up to five claims and 12 sources per claim. It may use more API credits.";
+}
+$("lowcost").onchange=updateModeHelp;
+async function loadDefaultMode(){
+  try{
+    const response=await fetch("/api/config");
+    if(response.ok){const config=await response.json();if(typeof config.low_cost_mode==="boolean")$("lowcost").checked=config.low_cost_mode;}
+  }catch(e){/* Keep the low-cost default if configuration cannot be loaded. */}
+  updateModeHelp();$("lowcost").disabled=false;$("go").disabled=false;
+}
+loadDefaultMode();
 function cleanModelFormatting(answer){
   // Remove formatting only; links are made exclusively from API citations below.
   const chars=Array.from(answer), drop=new Set();
@@ -78,16 +100,19 @@ $("go").onclick=async()=>{
   const btn=$("go");$("err").textContent="";$("out").hidden=true;
   const text=$("t").value.trim();
   if(text.length<10){$("err").textContent="Enter at least 10 characters.";return}
-  btn.disabled=true;btn.textContent="Checking...";
+  const lowCost=$("lowcost").checked;btn.disabled=true;$("lowcost").disabled=true;btn.textContent="Checking...";
+  $("loading").textContent="Checking claims and available evidence. This may take a while.";
   try{
-    const r=await fetch("/api/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text})});
+    const r=await fetch("/api/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text,low_cost_mode:lowCost})});
     const d=await r.json();
     if(!r.ok)throw new Error(typeof d.detail==="string"?d.detail:"Check your input and try again.");
     const v=$("v");v.textContent=d.verdict;v.className="verdict "+(["Supported","Refuted"].includes(d.verdict)?d.verdict:"uncertain");
     $("ex").textContent=d.explanation;
-    const s=$("sc");s.replaceChildren(
-      el("span","AI language observations: Bias "+d.llm.bias),
-      el("span","Sensationalism "+d.llm.sensationalism));
+    const s=$("sc"),u=d.usage,limits=d.limits;
+    s.replaceChildren(
+      el("span",(limits.low_cost_mode?"Low-cost mode":"Standard mode")+": up to "+limits.max_claims+" claim(s) and "+limits.max_sources_per_claim+" source(s) per claim."),
+      el("span","OpenAI requests: "+u.api_requests+" (web-search requests: "+u.web_search_requests+"). Observed tokens: "+u.input_tokens+" input, "+u.output_tokens+" output."),
+      el("span","Token counts cover "+u.responses_with_usage+" response(s); they are not a bill or a spending cap. See the OpenAI usage dashboard for charges."));
     const cl=$("cl");cl.replaceChildren();
     d.claims.forEach(c=>{
       const box=el("div",null,"claim");box.append(el("p",c.claim));
@@ -95,8 +120,8 @@ $("go").onclick=async()=>{
       if(c.verdict_source==="web")box.append(el("div","Fact-check verdict: Insufficient evidence"));
       const ul=el("ul");
       if(c.reviews.length)c.reviews.forEach(x=>{
-        const li=el("li");const a=el("a",x.publisher+": "+(x.rating||"No rating"));a.href=x.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);li.append(document.createTextNode(" — Reviewed claim: "+x.reviewed_claim+" ("+(x.assessment==="INSUFFICIENT"?"not conclusive":x.assessment.toLowerCase())+")"));ul.append(li)});
-      else ul.append(el("li",c.error?"Fact-check lookup failed.":"No published fact-check found."));
+        const li=el("li");const a=el("a",x.publisher+": "+(x.rating||"No rating"));a.href=x.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);if(x.date)li.append(document.createTextNode(" — Review date: "+x.date));li.append(document.createTextNode(" — Reviewed claim: "+x.reviewed_claim+" ("+(x.assessment==="INSUFFICIENT"?"not conclusive":x.assessment.toLowerCase())+")"));if(x.assessment_error)li.append(document.createTextNode(" — "+x.assessment_error));ul.append(li)});
+      else ul.append(el("li",c.error?c.error:"No published fact-check found."));
       box.append(ul);
       if(c.web?.status==="ok"){
         const web=el("div");
@@ -116,7 +141,7 @@ $("go").onclick=async()=>{
       cl.append(box)});
     $("out").hidden=false;
   }catch(e){$("err").textContent=e.message}
-  btn.disabled=false;btn.textContent="Check this text";
+  btn.disabled=false;$("lowcost").disabled=false;btn.textContent="Check this text";$("loading").textContent="";
 };
 </script>
 </body>
