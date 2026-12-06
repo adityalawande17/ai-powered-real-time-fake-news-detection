@@ -1,10 +1,13 @@
 """Extract claims and assess matching published fact-checks."""
 import asyncio, json, os, re
+import time
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
+from source_reader import normalize_text, read_source
 
 load_dotenv()
 OPENAI_KEY = os.getenv("OPENAI_API_KEY", "")
@@ -12,6 +15,101 @@ FC_KEY = os.getenv("FACTCHECK_API_KEY", "")
 MODEL = os.getenv("OPENAI_MODEL", "gpt-6-luna")
 OPENAI_URL = "https://api.openai.com/v1/responses"
 FC_URL = "https://factchecktools.googleapis.com/v1alpha1/claims:search"
+MAX_SEARCH_CANDIDATES = 12
+MAX_CHECKED_SOURCES = 12
+SOURCE_BATCH_SIZE = 3
+SOURCE_BUDGET_SECONDS = 75
+async def assess_source(model_client, claim, source):
+    """Classify a source only when the model quotes text actually retrieved."""
+    result = await read_source(source.get("url", ""))
+    if result.status != "ok":
+        return {"assessment": "UNCLEAR", "passage": "", "reason": result.reason, "retrieval_status": result.status}
+    text = result.text
+    prompt = (GUARD + "Use only the source text below to assess the claim. Check names, dates, "
+              "numbers, negation, and scope. Return JSON with assessment SUPPORTS, CONTRADICTS, "
+              "or UNCLEAR, and passage: a short exact quotation copied from the source that directly "
+              "supports the assessment. If unclear use an empty passage.\n<<<CONTENT>>>\n" +
+              json.dumps({"claim": claim, "source_text": text}, ensure_ascii=False) + "\n<<<CONTENT>>>")
+    try:
+        data = await openai_json(model_client, prompt)
+        assessment = data.get("assessment")
+        passage = data.get("passage")
+        if (assessment in {"SUPPORTS", "CONTRADICTS"} and isinstance(passage, str)
+                and 20 <= len(normalize_text(passage)) <= 400
+                and normalize_text(passage) in (result.verbatim_text or text)):
+            return {"assessment": assessment, "passage": normalize_text(passage), "reason": "", "retrieval_status": "ok"}
+    except (httpx.HTTPError, KeyError, ValueError, TypeError):
+        pass
+    return {"assessment": "UNCLEAR", "passage": "", "reason": "No verifiable passage found.", "retrieval_status": "ok"}
+
+
+def source_verdict(sources):
+    assessments = {s.get("assessment") for s in sources}
+    if "SUPPORTS" in assessments and "CONTRADICTS" not in assessments:
+        return "SUPPORTED"
+    if "CONTRADICTS" in assessments and "SUPPORTS" not in assessments:
+        return "REFUTED"
+    return "INSUFFICIENT"
+
+
+def source_key(url):
+    """Deduplicate common tracking variants without changing fetched URLs."""
+    try:
+        parsed = urlsplit(url)
+        query = [(key, value) for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+                 if not key.lower().startswith("utm_")]
+        return urlunsplit((parsed.scheme.lower(), parsed.netloc.lower(), parsed.path, urlencode(query), ""))
+    except ValueError:
+        return url
+
+
+def diverse_sources(sources):
+    """Deduplicate and interleave hostnames; different hosts need not be independent."""
+    unique = {}
+    groups = {}
+    for source in sources:
+        url = source.get("url", "")
+        key = source_key(url)
+        if key in unique:
+            continue
+        unique[key] = source
+        try:
+            host = (urlsplit(url).hostname or "").lower()
+        except ValueError:
+            host = ""
+        groups.setdefault(host, []).append(source)
+    ordered = []
+    while groups:
+        for host in list(groups):
+            ordered.append(groups[host].pop(0))
+            if not groups[host]:
+                del groups[host]
+    return ordered
+
+
+async def assess_candidates(claim, sources, check_source):
+    """Assess bounded batches, moving past unavailable or irrelevant pages."""
+    selected = diverse_sources(sources)[:MAX_CHECKED_SOURCES]
+    by_url = {}
+    deadline = time.monotonic() + SOURCE_BUDGET_SECONDS
+    for start in range(0, len(selected), SOURCE_BATCH_SIZE):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        batch = selected[start:start + SOURCE_BATCH_SIZE]
+        async def bounded(source):
+            try:
+                return await asyncio.wait_for(check_source(claim, source), timeout=max(0.01, deadline - time.monotonic()))
+            except asyncio.TimeoutError:
+                return {"assessment": "UNCLEAR", "passage": "", "reason": "Source assessment time limit reached.", "retrieval_status": "timeout"}
+        results = await asyncio.gather(*(bounded(source) for source in batch))
+        by_url.update({source_key(source["url"]): result for source, result in zip(batch, results)})
+        decisive = [result["assessment"] for result in by_url.values() if result.get("assessment") in ("SUPPORTS", "CONTRADICTS")]
+        if len(decisive) >= 2 or len(set(decisive)) > 1:
+            break
+    for source in sources:
+        source.update(by_url.get(source_key(source["url"]), {"assessment": "UNCLEAR", "passage": "", "reason": "Not checked within the source or time limit.", "retrieval_status": "not_checked"}))
+    return source_verdict(sources)
 
 app = FastAPI(title="Fake News Verifier")
 
@@ -130,11 +228,12 @@ async def search_web_evidence(client, claim: str) -> dict:
               "VERDICT: SUPPORTED, VERDICT: REFUTED, or VERDICT: INSUFFICIENT. "
               "After the first line, explain briefly in plain text, without Markdown or written-out URLs, using "
               "reliable sources. Check dates, names, numbers and context; state uncertainty "
-              "or conflicting reporting. Do not assume a claim is false because a fact-check "
-              "was not found. Cite the sources used.\n<<<CONTENT>>>\n" + claim + "\n<<<CONTENT>>>")
+              "or conflicting reporting. Seek multiple independent reliable sources when possible. "
+              "Do not assume a claim is false because a fact-check was not found. Cite the sources used.\n<<<CONTENT>>>\n" + claim + "\n<<<CONTENT>>>")
     body = {"model": MODEL, "input": [{"role": "developer", "content": GUARD},
                                       {"role": "user", "content": prompt}],
-            "tools": [{"type": "web_search"}], "tool_choice": "required", "store": False}
+            "tools": [{"type": "web_search"}], "tool_choice": "required", "store": False,
+            "include": ["web_search_call.action.sources"]}
     try:
         response = await client.post(OPENAI_URL, headers={"Authorization": f"Bearer {OPENAI_KEY}"},
                                      json=body, timeout=120)
@@ -168,7 +267,22 @@ async def search_web_evidence(client, claim: str) -> dict:
         # they do not guarantee that the model's interpretation is correct.
         header = re.fullmatch(r"\s*VERDICT:\s*(SUPPORTED|REFUTED|INSUFFICIENT)\s*", answer.split("\n", 1)[0], re.IGNORECASE)
         verdict = header.group(1).upper() if header else "INSUFFICIENT"
-        return {"status": "ok", "answer": answer, "sources": sources, "verdict": verdict}
+        candidates = []
+        known_urls = {source_key(source["url"]) for source in sources}
+        for item in data.get("output", []):
+            if item.get("type") != "web_search_call":
+                continue
+            action = item.get("action") or {}
+            for source in action.get("sources") or []:
+                url = source.get("url", "") if isinstance(source, dict) else ""
+                if isinstance(url, str) and url.startswith("https://") and source_key(url) not in known_urls:
+                    candidates.append({"url": url, "title": source.get("title") or "Additional search source"})
+                    known_urls.add(source_key(url))
+                    if len(candidates) >= MAX_SEARCH_CANDIDATES:
+                        break
+            if len(candidates) >= MAX_SEARCH_CANDIDATES:
+                break
+        return {"status": "ok", "answer": answer, "sources": sources, "candidates": candidates, "verdict": verdict}
     except httpx.HTTPStatusError as exc:
         if exc.response.status_code == 429:
             return {"status": "unavailable", "reason": "Web search quota or rate limit reached. Check OpenAI usage and try again later."}
@@ -209,15 +323,22 @@ async def verify(body: VerifyIn):
                     review["assessment"] = assessment
                 fc["verdict"] = summarize_claim(assessments)
                 fc["review_conflict"] = {"SUPPORTED", "REFUTED"}.issubset(assessments)
-            # Search only when fact-check reviews are inconclusive.
+            # The reader validates public addresses and pins the connection.
+            semaphore = asyncio.Semaphore(4)
+            async def check_source(claim, source):
+                async with semaphore:
+                    return await assess_source(client, claim, source)
+
             async def add_web_result(fc):
                 fc["web"] = await search_web_evidence(client, fc["claim"]) if fc["verdict"] == "INSUFFICIENT" else {"status": "not_needed"}
                 fc["fact_check_verdict"] = fc["verdict"]
                 fc["verdict_source"] = "fact_check" if fc["verdict"] != "INSUFFICIENT" else "none"
-                if fc["web"].get("status") == "ok" and not fc["review_conflict"]:
-                    web_verdict = fc["web"].get("verdict")
-                    if web_verdict in ("SUPPORTED", "REFUTED"):
-                        fc["verdict"] = web_verdict
+                if fc["web"].get("status") == "ok":
+                    sources = fc["web"]["sources"] + fc["web"].get("candidates", [])
+                    assessed = await assess_candidates(fc["claim"], sources, check_source)
+                    if (not fc["review_conflict"] and assessed != "INSUFFICIENT"
+                            and assessed == fc["web"].get("verdict")):
+                        fc["verdict"] = assessed
                         fc["verdict_source"] = "web"
             await asyncio.gather(*(add_web_result(fc) for fc in fcs))
     except httpx.HTTPStatusError as e:
@@ -227,7 +348,7 @@ async def verify(body: VerifyIn):
     verdict = overall_verdict(fcs)
     explanation = ("No checkable factual claims were identified." if not claims else
                    "Results use matching published fact-checks or, when those are inconclusive, "
-                   "a cited AI web assessment. Review the sources: AI assessments can be wrong.")
+                   "a web assessment checked against accessible source text. Review the sources: AI assessments can be wrong.")
     return {"verdict": verdict, "claims": fcs, "llm": llm,
             "explanation": explanation,
             "fact_check_errors": any(x["error"] for x in fcs)}

@@ -100,8 +100,17 @@ $("go").onclick=async()=>{
       box.append(ul);
       if(c.web?.status==="ok"){
         const web=el("div");
-        web.append(el("h3","Web assessment"),renderWebAnswer(c.web.answer,c.web.sources));
-        web.append(el("div","Only numbered links are sources returned by the search API. Other source names in the explanation may not be cited.","meta"));
+        web.append(el("h3","Web search summary"),renderWebAnswer(c.web.answer,c.web.sources));
+        web.append(el("div","The search summary is preliminary. The source assessments below may differ; links and model judgments are not proof.","meta"));
+        const sourceList=el("ul");
+        [...c.web.sources,...(c.web.candidates||[])].forEach(source=>{
+          const li=el("li"),a=el("a",source.title||"Source");a.href=source.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);
+          const labels={SUPPORTS:"Supports claim",CONTRADICTS:"Contradicts claim",UNCLEAR:"Unclear or unassessed"};
+          li.append(document.createTextNode(" — "+(labels[source.assessment]||"Unclear or unassessed")));
+          if(source.passage)li.append(el("blockquote",source.passage));
+          else if(source.reason)li.append(document.createTextNode(" ("+source.reason+")"));
+          sourceList.append(li);
+        });web.append(sourceList);
         box.append(web);
       }else if(c.web?.status==="unavailable")box.append(el("p",c.web.reason));
       cl.append(box)});

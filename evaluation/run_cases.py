@@ -12,11 +12,12 @@ sys.path.insert(0, str(ROOT))
 import main
 
 
-async def run(limit):
-    cases = json.loads((ROOT / 'evaluation' / 'claim_cases.json').read_text(encoding='utf-8'))[:limit]
-    output = ROOT / 'tmp' / 'evaluation_results.jsonl'
+async def run(limit, case_file):
+    cases = json.loads(case_file.read_text(encoding='utf-8'))[:limit]
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    output = ROOT / 'tmp' / f'evaluation_results_{stamp}.jsonl'
     output.parent.mkdir(parents=True, exist_ok=True)
-    with output.open('w', encoding='utf-8') as stream:
+    with output.open('x', encoding='utf-8') as stream:
         for case in cases:
             start = time.monotonic()
             try:
@@ -37,5 +38,7 @@ async def run(limit):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--limit', type=int, default=8, choices=range(1, 9))
-    asyncio.run(run(parser.parse_args().limit))
+    parser.add_argument('--limit', type=int, default=8, choices=range(1, 101))
+    parser.add_argument('--cases', type=Path, default=ROOT / 'evaluation' / 'claim_cases.json')
+    args = parser.parse_args()
+    asyncio.run(run(args.limit, args.cases))

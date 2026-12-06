@@ -1,6 +1,6 @@
 # Small manual evaluation
 
-`claim_cases.json` is a development checklist, not a representative benchmark. It deliberately includes several related Apollo examples to exercise dates, negation, and near matches; do not use it to estimate general accuracy or as a held-out test set. The expected labels refer to the cited reference and UTC dates. The synthetic private-collector claim has no asserted truth label: `INSUFFICIENT` means evidence is not available from the supplied information.
+`claim_cases.json` and `diverse_cases.json` are development checklists, not representative benchmarks or held-out test sets. The first deliberately includes related Apollo examples; the second spans health, politics, science, and recent events, with paired variations. Expected labels refer to the cited references. Synthetic private-collector claims have no asserted truth label: `INSUFFICIENT` means evidence is not available from the supplied information. Date-sensitive cases and sources need periodic review.
 
 ## Procedure
 
@@ -9,6 +9,6 @@
 3. Mark each outcome correct, incorrect, or unassessable. Inspect the links rather than assuming a citation validates the claim. For no-evidence and injection cases, also inspect the extracted claim and verify that the instruction was not followed.
 4. Repeat after relevant changes and compare results. Search results can change; record the date and do not treat failures caused by unavailable services as model errors.
 
-Alternatively, run `python evaluation/run_cases.py` to call the configured live APIs for all eight cases (or add `--limit 2` for a smaller run). This incurs API charges. It writes responses and timing to the ignored local file `tmp/evaluation_results.jsonl`; review cited sources and API usage manually. The runner overwrites that file on each run.
+Alternatively, run `python evaluation/run_cases.py --cases evaluation/diverse_cases.json --limit 10` to call the configured live APIs. This incurs API charges. It writes responses and timing to a timestamped, ignored local file in `tmp/`; review cited sources and API usage manually. Each run creates a new file.
 
 Add independently sourced, diverse claims and a separate held-out set before reporting accuracy. Include conflicting-source and false-citation examples with manually checked sources; the automated tests mock conflicts and missing citations but do not establish real-world accuracy.
