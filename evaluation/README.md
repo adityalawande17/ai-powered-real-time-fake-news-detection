@@ -11,4 +11,10 @@
 
 Alternatively, run `python evaluation/run_cases.py --cases evaluation/diverse_cases.json --limit 10` to call the configured live APIs. This incurs API charges. It writes responses and timing to a timestamped, ignored local file in `tmp/`; review cited sources and API usage manually. Each run creates a new file.
 
+After a run, use `python evaluation/analyze_results.py tmp/<results-file>.jsonl` to summarize outcomes, latency, and source statuses. This summary does not check whether passages support their assessments.
+
 Add independently sourced, diverse claims and a separate held-out set before reporting accuracy. Include conflicting-source and false-citation examples with manually checked sources; the automated tests mock conflicts and missing citations but do not establish real-world accuracy.
+
+## Held-out v1
+
+`held_out_v1.json` is a small, fixed set prepared after the earlier development examples. It covers health, international agreements, science and culture, and has paired altered facts plus two synthetic evidence-absence cases. The labels were checked against the linked sources on 6 December 2026; the source links for two unsupported cases are intentionally null. Pairs share sources and topics, and the set is small and hand-selected, so do not treat its results as representative accuracy. Once results are inspected, this set is no longer an untouched holdout for changes motivated by its failures; future changes require a fresh independent set.

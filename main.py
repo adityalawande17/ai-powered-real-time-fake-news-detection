@@ -37,7 +37,21 @@ async def assess_source(model_client, claim, source):
         if (assessment in {"SUPPORTS", "CONTRADICTS"} and isinstance(passage, str)
                 and 20 <= len(normalize_text(passage)) <= 400
                 and normalize_text(passage) in (result.verbatim_text or text)):
-            return {"assessment": assessment, "passage": normalize_text(passage), "reason": "", "retrieval_status": "ok"}
+            passage = normalize_text(passage)
+            # A real quotation may still describe a different person or event.
+            # Check the exact passage separately, without the rest of the page or
+            # the first model judgment, and abstain when context is missing.
+            confirmation_prompt = (GUARD + "Judge ONLY whether the quoted passage itself logically resolves the claim. "
+                "Do not use external knowledge or infer that similar words describe the same person, object, "
+                "event, time, or place. CONTRADICTS requires the passage to assert facts incompatible with the "
+                "specific claim, not merely describe a different case. SUPPORTS requires the passage itself to "
+                "establish every essential detail. If a name, date, location, context, or reference is missing, "
+                'return UNCLEAR. Return JSON: {"assessment":"SUPPORTS|CONTRADICTS|UNCLEAR"}.\n<<<CONTENT>>>\n' +
+                json.dumps({"claim": claim, "passage": passage}, ensure_ascii=False) + "\n<<<CONTENT>>>")
+            confirmation = await openai_json(model_client, confirmation_prompt)
+            if confirmation.get("assessment") == assessment:
+                return {"assessment": assessment, "passage": passage, "reason": "", "retrieval_status": "ok"}
+            return {"assessment": "UNCLEAR", "passage": "", "reason": "The passage did not clearly resolve the claim.", "retrieval_status": "ok"}
     except (httpx.HTTPError, KeyError, ValueError, TypeError):
         pass
     return {"assessment": "UNCLEAR", "passage": "", "reason": "No verifiable passage found.", "retrieval_status": "ok"}

@@ -148,6 +148,23 @@ class GroundingTests(unittest.IsolatedAsyncioTestCase):
                 result = await main.assess_source(client, "Apollo landed on the Moon.", {"url":"https://www.nasa.gov/story"})
             self.assertEqual(result["assessment"], "UNCLEAR")
 
+    async def test_unrelated_verbatim_passage_does_not_contradict(self):
+        passage = 'In 1987 a letter was sent to a different person in another country.'
+        with patch.object(main, 'read_source', AsyncMock(return_value=SourceResult('ok', text=passage))), \
+             patch.object(main, 'openai_json', AsyncMock(side_effect=[
+                 {'assessment': 'CONTRADICTS', 'passage': passage}, {'assessment': 'UNCLEAR'}])):
+            result = await main.assess_source(None, 'Someone placed an unsigned letter in a sealed envelope in an unknown town in 1987.', {'url': 'https://example.org'})
+        self.assertEqual(result['assessment'], 'UNCLEAR')
+        self.assertIn('did not clearly resolve', result['reason'])
+
+    async def test_second_assessment_error_is_inconclusive(self):
+        passage = 'The mission landed on the Moon on July 20, 1969.'
+        with patch.object(main, 'read_source', AsyncMock(return_value=SourceResult('ok', text=passage))), \
+             patch.object(main, 'openai_json', AsyncMock(side_effect=[
+                 {'assessment': 'SUPPORTS', 'passage': passage}, ValueError('invalid response')])):
+            result = await main.assess_source(None, 'The mission landed on the Moon on July 20, 1969.', {'url': 'https://example.org'})
+        self.assertEqual(result['assessment'], 'UNCLEAR')
+
     def test_conflicting_sources_are_inconclusive(self):
         self.assertEqual(main.source_verdict([{"assessment":"SUPPORTS"}, {"assessment":"CONTRADICTS"}]), "INSUFFICIENT")
         self.assertEqual(main.source_verdict([{"assessment":"UNCLEAR"}]), "INSUFFICIENT")
