@@ -40,7 +40,7 @@ h2{font-size:1.05rem;margin:32px 0 8px}
   <div id="err" role="alert"></div>
   <div id="out" hidden>
     <p class="verdict" id="v"></p>
-    <div class="meta">The summary reflects published fact-checks. Web assessments appear separately under each claim.</div>
+    <div class="meta">Results are based on available fact-checks or cited web assessments.</div>
     <h2>Why</h2><p id="ex"></p>
     <div class="scores" id="sc"></div>
     <h2>Claims checked</h2><div id="cl"></div>
@@ -49,23 +49,30 @@ h2{font-size:1.05rem;margin:32px 0 8px}
 <script>
 const $=id=>document.getElementById(id);
 function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
-function addSearchSuggestions(container,html){
-  if(typeof html!=="string"||!html)return false;
-  const doc=new DOMParser().parseFromString(html,"text/html");
-  const allowed=new Set(["DIV","SPAN","A","STYLE","P","BR"]);
-  for(const n of doc.querySelectorAll("head *, body *")){
-    if(!allowed.has(n.tagName))return false;
-    for(const attr of n.attributes){
-      const name=attr.name.toLowerCase(), value=attr.value;
-      if(!["class","id","style","href","target","rel","aria-label","title"].includes(name))return false;
-      if(name==="href"&&!/^https:\/\//i.test(value))return false;
-      if(name==="style"&&/url\s*\(|@import|expression\s*\(/i.test(value))return false;
-    }
-    if(n.tagName==="STYLE"&&/url\s*\(|@import|expression\s*\(/i.test(n.textContent))return false;
+function cleanModelFormatting(answer){
+  // Remove formatting only; links are made exclusively from API citations below.
+  const chars=Array.from(answer), drop=new Set();
+  for(const match of answer.matchAll(/\[([^\]]+)\]\(https?:\/\/[^\s)]+\)/g)){
+    const start=Array.from(answer.slice(0,match.index)).length;
+    const labelLength=Array.from(match[1]).length, total=Array.from(match[0]).length;
+    drop.add(start);
+    for(let i=start+1+labelLength;i<start+total;i++)drop.add(i);
   }
-  // Shadow DOM prevents Google's widget styles from affecting the rest of the page.
-  const host=el("div");container.append(host);host.attachShadow({mode:"open"}).innerHTML=html;
-  return true;
+  chars.forEach((ch,i)=>{if(ch==="*")drop.add(i)});
+  const positions=[0], clean=[];
+  chars.forEach((ch,i)=>{if(!drop.has(i))clean.push(ch);positions.push(clean.length)});
+  return {chars:clean,positions};
+}
+function renderWebAnswer(answer,sources){
+  const p=el("p"), {chars,positions}=cleanModelFormatting(answer);p.style.whiteSpace="pre-wrap";
+  let pos=0;
+  sources.slice().sort((a,b)=>a.end_index-b.end_index).forEach((source,i)=>{
+    const originalEnd=Math.max(0,Math.min(positions.length-1,source.end_index));
+    const end=Math.max(pos,positions[originalEnd]);
+    p.append(document.createTextNode(chars.slice(pos,end).join("")));
+    const a=el("a"," ["+(i+1)+"]");a.href=source.url;a.title=source.title;a.target="_blank";a.rel="noopener noreferrer";p.append(a);pos=end;
+  });
+  p.append(document.createTextNode(chars.slice(pos).join("")));return p;
 }
 $("go").onclick=async()=>{
   const btn=$("go");$("err").textContent="";$("out").hidden=true;
@@ -84,7 +91,8 @@ $("go").onclick=async()=>{
     const cl=$("cl");cl.replaceChildren();
     d.claims.forEach(c=>{
       const box=el("div",null,"claim");box.append(el("p",c.claim));
-      box.append(el("div","Fact-check verdict: "+(c.verdict==="INSUFFICIENT"?"Insufficient evidence":c.verdict==="SUPPORTED"?"Supported":"Refuted")));
+      box.append(el("div","Claim verdict: "+(c.verdict==="INSUFFICIENT"?"Insufficient evidence":c.verdict==="SUPPORTED"?"Supported":"Refuted")+(c.verdict_source==="web"?" (web assessment)":c.verdict_source==="fact_check"?" (published fact-check)":"")));
+      if(c.verdict_source==="web")box.append(el("div","Fact-check verdict: Insufficient evidence"));
       const ul=el("ul");
       if(c.reviews.length)c.reviews.forEach(x=>{
         const li=el("li");const a=el("a",x.publisher+": "+(x.rating||"No rating"));a.href=x.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);li.append(document.createTextNode(" — Reviewed claim: "+x.reviewed_claim+" ("+(x.assessment==="INSUFFICIENT"?"not conclusive":x.assessment.toLowerCase())+")"));ul.append(li)});
@@ -92,13 +100,8 @@ $("go").onclick=async()=>{
       box.append(ul);
       if(c.web?.status==="ok"){
         const web=el("div");
-        if(addSearchSuggestions(web,c.web.suggestions)){
-          web.prepend(el("h3","Web assessment"));
-          const answer=el("p",c.web.answer);answer.style.whiteSpace="pre-wrap";web.insertBefore(answer,web.lastChild);
-          const links=el("ul");c.web.sources.forEach(source=>{
-            const li=el("li"),a=el("a",source.title);a.href=source.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);links.append(li)
-          });web.insertBefore(links,web.lastChild);
-        }else web.replaceChildren(el("p","Web assessment could not be displayed safely."));
+        web.append(el("h3","Web assessment"),renderWebAnswer(c.web.answer,c.web.sources));
+        web.append(el("div","Only numbered links are sources returned by the search API. Other source names in the explanation may not be cited.","meta"));
         box.append(web);
       }else if(c.web?.status==="unavailable")box.append(el("p",c.web.reason));
       cl.append(box)});
