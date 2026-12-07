@@ -1,6 +1,7 @@
 """Bounded public-web HTML retrieval with DNS-pinned TLS connections."""
 import asyncio
 from dataclasses import dataclass
+from datetime import date
 from html.parser import HTMLParser
 import http.client
 import ipaddress
@@ -20,6 +21,7 @@ class SourceResult:
     text: str = ""
     reason: str = ""
     verbatim_text: str = ""
+    published_date: str = ""
 
 
 def normalize_text(value):
@@ -32,6 +34,7 @@ class ArticleText(HTMLParser):
         self.hidden = 0
         self.parts = []
         self.metadata = []
+        self.publication_dates = set()
 
     def handle_starttag(self, tag, attrs):
         if tag == "meta":
@@ -44,6 +47,11 @@ class ArticleText(HTMLParser):
                 entry = label + ": " + content
                 if entry not in self.metadata:
                     self.metadata.append(entry)
+                if label == "Publication date metadata" and re.fullmatch(r"\d{4}-\d{2}-\d{2}(?:T[^\s]*)?", content):
+                    try:
+                        self.publication_dates.add(date.fromisoformat(content[:10]).isoformat())
+                    except ValueError:
+                        pass
         if tag in {"script", "style", "nav", "header", "footer", "noscript", "svg"}:
             self.hidden += 1
 
@@ -105,7 +113,8 @@ def _fetch_pinned(host, address, path):
         parser.feed(body.decode(charset, errors="replace"))
         text = normalize_text(" ".join(parser.metadata + parser.parts))[:MAX_CHARS]
         verbatim = normalize_text(" ".join([m.split(": ", 1)[-1] for m in parser.metadata] + parser.parts))[:MAX_CHARS]
-        return SourceResult("ok", text=text, verbatim_text=verbatim) if text else SourceResult("unavailable", reason="The page contained no readable text.")
+        published = next(iter(parser.publication_dates)) if len(parser.publication_dates) == 1 else ""
+        return SourceResult("ok", text=text, verbatim_text=verbatim, published_date=published) if text else SourceResult("unavailable", reason="The page contained no readable text.")
     finally:
         connection.close()
 

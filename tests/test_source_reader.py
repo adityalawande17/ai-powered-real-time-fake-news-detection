@@ -69,3 +69,16 @@ class SourceReaderTests(unittest.TestCase):
         parser.feed('<meta property="og:description" content="A description"><body>Article<script>secret</script></body>')
         self.assertEqual(parser.metadata, ['Page description: A description'])
         self.assertEqual(parser.parts, ['Article'])
+
+    def test_conflicting_publication_metadata_does_not_choose_a_date(self):
+        response = MagicMock(status=200)
+        response.getheader.side_effect = lambda name, default='': {'Content-Type': 'text/html', 'Content-Encoding': 'identity'}.get(name, default)
+        response.headers.get_content_charset.return_value = 'utf-8'
+        response.read.return_value = (b'<meta property="article:published_time" content="2025-01-02">'
+                                      b'<meta name="datePublished" content="2026-01-02"><p>Content</p>')
+        with patch('source_reader.socket.create_connection'), patch('source_reader.ssl.create_default_context'), \
+             patch('source_reader.http.client.HTTPSConnection') as factory:
+            factory.return_value.getresponse.return_value = response
+            result = reader._fetch_pinned('example.org', '93.184.216.34', '/')
+        self.assertEqual(result.status, 'ok')
+        self.assertEqual(result.published_date, '')

@@ -3,60 +3,82 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Claim check</title>
-<style>
-:root{--bg:#f3f5f8;--ink:#17202e;--mute:#5d6878;--line:#d5dbe4;--card:#fff;--real:#14715f;--fake:#b3261e;--unv:#9a6200}
-@media (prefers-color-scheme:dark){:root{--bg:#0f141c;--ink:#e8ecf2;--mute:#9aa6b8;--line:#2a3342;--card:#171e29;--real:#4fc3a8;--fake:#ff8a80;--unv:#f0b44c}}
-*{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 "IBM Plex Sans","Segoe UI",system-ui,sans-serif}
-main{max-width:760px;margin:0 auto;padding:40px 20px 64px}
-h1{font-size:1.6rem;margin:0 0 4px;letter-spacing:-.01em}
-.sub{color:var(--mute);margin:0 0 24px}
-.mode{display:flex;align-items:center;gap:10px;font-weight:600;margin-bottom:4px}
-.mode input{appearance:none;width:44px;height:24px;border-radius:12px;background:var(--line);position:relative;cursor:pointer;flex:none}
-.mode input::after{content:"";position:absolute;left:3px;top:3px;width:18px;height:18px;border-radius:50%;background:var(--card);transition:transform .15s}
-.mode input:checked{background:var(--real)}.mode input:checked::after{transform:translateX(20px)}
-.mode input:focus-visible{outline:3px solid var(--ink);outline-offset:2px}.mode input:disabled{opacity:.6;cursor:wait}
-textarea{width:100%;min-height:150px;padding:14px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--ink);font:inherit;resize:vertical}
-textarea:focus,button:focus-visible,a:focus-visible{outline:3px solid var(--ink);outline-offset:2px}
-button{margin-top:12px;padding:10px 20px;border:0;border-radius:6px;background:var(--ink);color:var(--bg);font:inherit;font-weight:600;cursor:pointer}
-button:disabled{opacity:.5;cursor:wait}
-#err{color:var(--fake);margin-top:12px}
-#out{margin-top:36px}
-.verdict{font-size:3.4rem;font-weight:700;line-height:1;letter-spacing:-.02em;margin:0}
-.Supported{color:var(--real)}.Refuted{color:var(--fake)}.uncertain{color:var(--unv)}
-.bar{height:6px;background:var(--line);border-radius:3px;margin:14px 0 4px;overflow:hidden}
-.bar i{display:block;height:100%;background:currentColor}
-.meta{color:var(--mute);font-size:.9rem}
-h2{font-size:1.05rem;margin:32px 0 8px}
-.claim{background:var(--card);border:1px solid var(--line);border-radius:6px;padding:14px;margin-bottom:10px}
-.claim p{margin:0 0 6px;font-weight:600}
-.claim ul{margin:0;padding-left:18px;color:var(--mute);font-size:.92rem}
-.claim a{color:var(--ink)}
-.scores{display:flex;gap:20px;flex-wrap:wrap;color:var(--mute);font-size:.92rem}
-</style>
+<title>Claim Check — Find the evidence</title>
+<meta name="description" content="Check a claim against published fact-checks and web evidence.">
+<meta name="theme-color" content="#090e1b">
+<link rel="stylesheet" href="/static/styles.css">
 </head>
 <body>
-<main>
-  <h1>Claim check</h1>
-  <p class="sub">Paste a news article, post, or claim to search fact-checks and, when needed, web sources.</p>
-  <label class="mode" for="lowcost"><input type="checkbox" role="switch" id="lowcost" checked disabled> Low-cost mode</label>
-  <p class="meta" id="modehelp">Low-cost mode checks up to one claim and three sources. Other statements in an article may not be checked.</p>
-  <textarea id="t" maxlength="5000" aria-label="Text to verify"></textarea>
-  <button id="go" disabled>Check this text</button>
-  <div id="loading" role="status" aria-live="polite"></div>
-  <div id="err" role="alert"></div>
-  <div id="out" hidden>
-    <p class="verdict" id="v"></p>
-    <div class="meta">Results are based on available fact-checks or cited web assessments.</div>
-    <h2>Why</h2><p id="ex"></p>
-    <div class="scores" id="sc"></div>
-    <h2>Claims checked</h2><div id="cl"></div>
-  </div>
-</main>
+<svg class="icon-sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-spark" viewBox="0 0 24 24"><path d="M12 2.5 13.9 9l6.6 2-6.6 2L12 19.5 10 13l-6.5-2L10 9 12 2.5Z"/><path d="m19 16 .8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z"/></symbol>
+  <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+  <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10.7" cy="10.7" r="6.2"/><path d="m15.3 15.3 4.2 4.2"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5Zm-9 9 9 5 9-5M3 16l9 5 9-5"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M9.5 14.5 14.5 9.5M8 17H6a4 4 0 0 1 0-8h3m6 0h3a4 4 0 0 1 0 8h-3"/></symbol>
+  <symbol id="i-send" viewBox="0 0 24 24"><path d="m12 19 0-14M6 11l6-6 6 6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></symbol>
+</svg>
+<header class="topbar" id="top">
+  <a class="brand" href="#top" aria-label="Claim Check home"><span class="brand-mark"><svg><use href="#i-spark"/></svg></span><span>claim<span class="brand-accent">check.</span></span></a>
+  <nav class="nav-links" aria-label="Main navigation"><a href="#how-it-works">How it works</a><a href="#about">About us</a><a href="#why">Why we made this</a></nav>
+  <button class="top-cta" id="nav-start" type="button">Start a check</button>
+</header>
+<div class="app-layout">
+  <aside class="sidebar" aria-label="Verification workspace">
+    <div class="sidebar-top"><div class="sidebar-heading"><span>YOUR WORKSPACE</span><span class="sidebar-dot"></span></div>
+      <button class="new-check" id="new-check" type="button"><svg><use href="#i-plus"/></svg><span>New check</span></button>
+      <div class="history-heading"><span>HISTORY</span><span class="soon">COMING SOON</span></div>
+      <div class="history-placeholder"><span class="history-icon"><svg><use href="#i-layers"/></svg></span><p>Your checks will live here</p><small>History will be available when we connect a database.</small></div>
+    </div>
+    <div class="sidebar-bottom"><div class="mode-head"><div><span class="mode-title">Low-cost mode</span><span class="mode-sub">Use fewer API credits</span></div><label class="switch"><input type="checkbox" role="switch" id="lowcost" checked disabled aria-label="Low-cost mode"><span class="switch-track"></span></label></div>
+      <p class="mode-help" id="modehelp">Checks up to one claim and three sources. Other statements may not be checked.</p>
+      <div class="sidebar-note"><span class="note-dot"></span> Evidence first, always</div>
+    </div>
+  </aside>
+  <main class="main-content" id="main-content">
+    <section class="hero" aria-labelledby="hero-title">
+      <div class="hero-copy"><div class="eyebrow"><span class="eyebrow-dot"></span> A LITTLE MORE CONTEXT GOES A LONG WAY</div>
+        <h1 id="hero-title">Think twice.<br><span>Know more.</span></h1>
+        <p class="hero-description">Not everything online tells the whole story. Check the claims you come across and see the evidence for yourself.</p>
+        <div class="hero-actions"><button class="primary-button" id="start" type="button"><svg><use href="#i-search"/></svg>Check a claim</button><a class="text-link" href="#how-it-works">See how it works <span>↗</span></a></div>
+        <div class="hero-footnote"><span class="tiny-orbit">✳</span><span>Thoughtfully built for a more informed internet.</span></div>
+      </div>
+      <div class="hero-visual" aria-label="How Claim Check approaches a claim"><div class="visual-glow"></div><div class="visual-card">
+        <div class="visual-card-top"><span class="visual-card-icon"><svg><use href="#i-spark"/></svg></span><span>THE BIGGER PICTURE</span><span class="visual-dots">•••</span></div>
+        <div class="visual-title">A claim is just<br><em>the starting point.</em></div><p>Go beyond the headline. Find the context, sources, and details that matter.</p>
+        <div class="visual-divider"></div><div class="visual-row"><span class="visual-row-icon"><svg><use href="#i-search"/></svg></span><div><strong>Find the claim</strong><small>Focus on what can be checked</small></div></div>
+        <div class="visual-row"><span class="visual-row-icon blue"><svg><use href="#i-link"/></svg></span><div><strong>Follow the evidence</strong><small>Explore sources and context</small></div></div>
+        <div class="visual-card-bottom"><span class="shield">✦</span> BUILT FOR CURIOUS MINDS</div>
+      </div><div class="orbit orbit-one"></div><div class="orbit orbit-two"></div><span class="orbit-star">✳</span></div>
+    </section>
+    <section class="workspace" id="workspace" aria-label="Verification results" hidden>
+      <div class="section-kicker"><span></span> YOUR CHECK</div><div id="loading" role="status" aria-live="polite"></div>
+      <ol id="progress" aria-label="Claim checking progress" aria-live="polite"></ol><div id="err" role="alert"></div>
+      <div id="out" hidden><p class="verdict" id="v"></p><div class="meta">Results are based on available fact-checks or cited web assessments.</div>
+        <h2>Why</h2><p id="ex"></p><div class="scores" id="sc"></div><h2>Claims checked</h2><div id="cl"></div>
+      </div>
+    </section>
+    <section class="how-section" id="how-it-works"><div class="section-heading"><div><div class="section-kicker"><span></span> SIMPLE BY DESIGN</div><h2>A clearer picture, in three steps.</h2></div><p>From a claim to its context, all in one place.</p></div>
+      <div class="step-grid"><article class="step"><span class="step-icon"><svg><use href="#i-plus"/></svg></span><h3>Share a claim</h3><p>Paste a post, article, or statement you want to look into.</p></article>
+        <article class="step"><span class="step-icon"><svg><use href="#i-search"/></svg></span><h3>We look for context</h3><p>We search published fact-checks and available web sources.</p></article>
+        <article class="step"><span class="step-icon"><svg><use href="#i-link"/></svg></span><h3>Explore the evidence</h3><p>See the assessment, supporting passages, and source links.</p></article></div>
+    </section>
+    <section class="about-section" id="about"><div class="section-kicker"><span></span> A LITTLE ABOUT US</div><div class="about-grid"><h2>Curiosity looks<br><em>good on you.</em></h2><div><p>Claim Check is a final year project built around a simple idea: finding context should feel approachable, not overwhelming.</p><p id="why">We made this to help people pause, ask better questions, and explore the evidence behind the information they encounter every day.</p><p class="about-note">An assessment is a starting point, not the final word. Always review the linked sources.</p></div></div></section>
+    <footer class="footer"><a class="footer-brand" href="#top">claim<span>check.</span></a><span>Made with curiosity · A final year project</span><a href="#top">Back to top</a></footer>
+  </main>
+</div>
+<div class="composer-wrap" id="composer" hidden><div class="composer-inner"><div class="composer-label"><span>READY WHEN YOU ARE</span><button class="close-composer" id="close-composer" type="button" aria-label="Close claim input"><svg><use href="#i-close"/></svg></button></div>
+  <div class="composer-box"><textarea id="t" maxlength="5000" rows="1" aria-label="Text to verify" placeholder="Paste a claim, post, or article to check..."></textarea><button id="go" class="send-button" type="button" aria-label="Check this text" disabled><svg><use href="#i-send"/></svg></button></div>
+  <p>AI can make mistakes. Check the sources before drawing conclusions.</p></div></div>
 <script>
 const $=id=>document.getElementById(id);
 function el(tag,text,cls){const e=document.createElement(tag);if(text!=null)e.textContent=text;if(cls)e.className=cls;return e}
+function openComposer(){$("composer").hidden=false;$("t").focus()}
+$("start").onclick=openComposer;
+$("nav-start").onclick=openComposer;
+$("new-check").onclick=openComposer;
+$("close-composer").onclick=()=>{$("composer").hidden=true;$("start").focus()};
+$('t').onkeydown=event=>{if((event.ctrlKey||event.metaKey)&&event.key==='Enter'&&!$('go').disabled){event.preventDefault();$('go').click()}};
 function updateModeHelp(){
   $("modehelp").textContent=$("lowcost").checked
     ? "Low-cost mode checks up to one claim and three sources. Other statements in an article may not be checked."
@@ -96,16 +118,47 @@ function renderWebAnswer(answer,sources){
   });
   p.append(document.createTextNode(chars.slice(pos).join("")));return p;
 }
+function handleProgress(event,state){
+  if(event.type==="stage"&&event.stage==="extracting")$("loading").textContent="Extracting checkable claims...";
+  if(event.type==="claims"){
+    $("progress").replaceChildren();state.claims={};
+    event.claims.forEach(claim=>{const item=el("li",claim.text+" — Waiting");state.claims[claim.index]={item,text:claim.text};$("progress").append(item)});
+    $("loading").textContent=event.claims.length?"Checking claims and available evidence...":"No checkable claims found.";
+  }
+  if(event.type==="claim"&&state.claims[event.index]){
+    const labels={fact_check:"Searching published fact-checks",matching:"Matching fact-checks",web_search:"Searching the web",sources:"Assessing source passages",complete:"Finished"};
+    const claim=state.claims[event.index];claim.item.textContent=claim.text+" — "+(labels[event.stage]||"Checking");
+  }
+}
+async function readVerification(response,onProgress){
+  if(!response.ok){const error=await response.json();throw new Error(typeof error.detail==="string"?error.detail:"Check your input and try again.")}
+  if(!response.body||!response.body.getReader)throw new Error("This browser cannot display verification progress. No automatic retry was made.");
+  const reader=response.body.getReader(),decoder=new TextDecoder();let pending="",result=null;
+  function accept(line){
+    if(!line.trim())return;
+    const event=JSON.parse(line);
+    if(event.type==="error")throw new Error(event.detail||"Verification failed.");
+    if(event.type==="result")result=event.data;else onProgress(event);
+  }
+  try{
+    while(true){const chunk=await reader.read();if(chunk.done)break;pending+=decoder.decode(chunk.value,{stream:true});
+      const lines=pending.split("\n");pending=lines.pop();lines.forEach(accept)}
+    pending+=decoder.decode();if(pending.trim())accept(pending);
+  }finally{reader.releaseLock()}
+  if(!result)throw new Error("The verification connection ended before a result arrived. API charges may still apply.");
+  return result;
+}
 $("go").onclick=async()=>{
   const btn=$("go");$("err").textContent="";$("out").hidden=true;
+  $("workspace").hidden=false;$("workspace").scrollIntoView?.({behavior:"smooth",block:"start"});
   const text=$("t").value.trim();
   if(text.length<10){$("err").textContent="Enter at least 10 characters.";return}
-  const lowCost=$("lowcost").checked;btn.disabled=true;$("lowcost").disabled=true;btn.textContent="Checking...";
+  const lowCost=$("lowcost").checked;btn.disabled=true;$("lowcost").disabled=true;btn.setAttribute("aria-label","Checking...");
+  $("progress").replaceChildren();
   $("loading").textContent="Checking claims and available evidence. This may take a while.";
   try{
-    const r=await fetch("/api/verify",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text,low_cost_mode:lowCost})});
-    const d=await r.json();
-    if(!r.ok)throw new Error(typeof d.detail==="string"?d.detail:"Check your input and try again.");
+    const r=await fetch("/api/verify/stream",{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({text,low_cost_mode:lowCost})});
+    const state={claims:{}};const d=await readVerification(r,event=>handleProgress(event,state));
     const v=$("v");v.textContent=d.verdict;v.className="verdict "+(["Supported","Refuted"].includes(d.verdict)?d.verdict:"uncertain");
     $("ex").textContent=d.explanation;
     const s=$("sc"),u=d.usage,limits=d.limits;
@@ -117,6 +170,7 @@ $("go").onclick=async()=>{
     d.claims.forEach(c=>{
       const box=el("div",null,"claim");box.append(el("p",c.claim));
       box.append(el("div","Claim verdict: "+(c.verdict==="INSUFFICIENT"?"Insufficient evidence":c.verdict==="SUPPORTED"?"Supported":"Refuted")+(c.verdict_source==="web"?" (web assessment)":c.verdict_source==="fact_check"?" (published fact-check)":"")));
+      if(c.explanation)box.append(el("div",c.explanation,"meta"));
       if(c.verdict_source==="web")box.append(el("div","Fact-check verdict: Insufficient evidence"));
       const ul=el("ul");
       if(c.reviews.length)c.reviews.forEach(x=>{
@@ -130,6 +184,7 @@ $("go").onclick=async()=>{
         const sourceList=el("ul");
         [...c.web.sources,...(c.web.candidates||[])].forEach(source=>{
           const li=el("li"),a=el("a",source.title||"Source");a.href=source.url;a.target="_blank";a.rel="noopener noreferrer";li.append(a);
+          if(source.published_date)li.append(document.createTextNode(" — Publisher-reported date: "+source.published_date));
           const labels={SUPPORTS:"Supports claim",CONTRADICTS:"Contradicts claim",UNCLEAR:"Unclear or unassessed"};
           li.append(document.createTextNode(" — "+(labels[source.assessment]||"Unclear or unassessed")));
           if(source.passage)li.append(el("blockquote",source.passage));
@@ -141,7 +196,7 @@ $("go").onclick=async()=>{
       cl.append(box)});
     $("out").hidden=false;
   }catch(e){$("err").textContent=e.message}
-  btn.disabled=false;$("lowcost").disabled=false;btn.textContent="Check this text";$("loading").textContent="";
+  btn.disabled=false;$("lowcost").disabled=false;btn.setAttribute("aria-label","Check this text");$("loading").textContent="";
 };
 </script>
 </body>

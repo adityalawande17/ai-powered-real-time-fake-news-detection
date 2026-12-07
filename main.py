@@ -6,7 +6,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import httpx
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, StrictBool
 from source_reader import normalize_text, read_source
 
@@ -26,6 +27,13 @@ SOURCE_BUDGET_SECONDS = 75
 # Per-request counters; concurrent verification tasks share their own tracker.
 USAGE = ContextVar("openai_usage", default=None)
 REQUEST_LIMITS = ContextVar("request_limits", default=None)
+PROGRESS = ContextVar("verification_progress", default=None)
+
+
+def emit_progress(event):
+    queue = PROGRESS.get()
+    if queue is not None:
+        queue.put_nowait(event)
 
 
 def mode_limits(low_cost):
@@ -80,6 +88,9 @@ async def assess_source(model_client, claim, source):
     if result.status != "ok":
         return {"assessment": "UNCLEAR", "passage": "", "reason": result.reason, "retrieval_status": result.status}
     text = result.text
+    def response(assessment, passage="", reason=""):
+        return {"assessment": assessment, "passage": passage, "reason": reason,
+                "retrieval_status": "ok", "published_date": result.published_date}
     prompt = (GUARD + "Use only the source text below to assess the claim. Check names, dates, "
               "numbers, negation, and scope. Return JSON with assessment SUPPORTS, CONTRADICTS, "
               "or UNCLEAR, and passage: a short exact quotation copied from the source that directly "
@@ -105,13 +116,13 @@ async def assess_source(model_client, claim, source):
                 json.dumps({"claim": claim, "passage": passage}, ensure_ascii=False) + "\n<<<CONTENT>>>")
             confirmation = await openai_json(model_client, confirmation_prompt)
             if confirmation.get("assessment") == assessment:
-                return {"assessment": assessment, "passage": passage, "reason": "", "retrieval_status": "ok"}
-            return {"assessment": "UNCLEAR", "passage": "", "reason": "The passage did not clearly resolve the claim.", "retrieval_status": "ok"}
+                return response(assessment, passage)
+            return response("UNCLEAR", reason="The passage did not clearly resolve the claim.")
     except httpx.HTTPError as exc:
-        return {"assessment": "UNCLEAR", "passage": "", "reason": openai_error_message(exc), "retrieval_status": "ok"}
+        return response("UNCLEAR", reason=openai_error_message(exc))
     except (KeyError, ValueError, TypeError):
-        return {"assessment": "UNCLEAR", "passage": "", "reason": "Source assessment returned an invalid response.", "retrieval_status": "ok"}
-    return {"assessment": "UNCLEAR", "passage": "", "reason": "No verifiable passage found.", "retrieval_status": "ok"}
+        return response("UNCLEAR", reason="Source assessment returned an invalid response.")
+    return response("UNCLEAR", reason="No verifiable passage found.")
 
 
 def source_verdict(sources):
@@ -183,6 +194,7 @@ async def assess_candidates(claim, sources, check_source):
     return source_verdict(sources)
 
 app = FastAPI(title="Fake News Verifier")
+app.mount("/static", StaticFiles(directory=os.path.join(os.path.dirname(__file__), "static")), name="static")
 
 
 class VerifyIn(BaseModel):
@@ -383,6 +395,26 @@ def overall_verdict(results: list[dict]) -> str:
     return "Insufficient evidence"
 
 
+def claim_explanation(fc):
+    if fc.get("review_conflict"):
+        return "Matching fact-check reviews disagree, so this claim remains inconclusive."
+    if fc.get("verdict_source") == "fact_check":
+        return "A published fact-check was assessed as matching this claim."
+    if fc.get("verdict_source") == "web":
+        return "The web assessment agrees with a checked source passage. Review the linked evidence."
+    web = fc.get("web", {})
+    if web.get("status") == "unavailable":
+        prefix = (fc.get("error") + " ") if fc.get("error") else ""
+        return prefix + web.get("reason", "Web search was unavailable.")
+    sources = web.get("sources", []) + web.get("candidates", [])
+    assessments = {source.get("assessment") for source in sources}
+    if {"SUPPORTS", "CONTRADICTS"}.issubset(assessments):
+        return "Checked sources disagree about this claim."
+    if not ({"SUPPORTS", "CONTRADICTS"} & assessments):
+        return "No checked source provided a passage that clearly resolved the claim."
+    return "The web summary and checked source passages did not give a consistent verdict."
+
+
 @app.post("/api/verify")
 async def verify(body: VerifyIn):
     usage = {"api_requests": 0, "web_search_requests": 0, "input_tokens": 0,
@@ -409,7 +441,9 @@ async def verify_request(body: VerifyIn):
         raise HTTPException(422, "Enter at least 10 non-whitespace characters.")
     try:
         async with httpx.AsyncClient() as client:
+            emit_progress({"type": "stage", "stage": "extracting"})
             claims = (await extract_claims(client, text))[:active_limits()["max_claims"]]
+            emit_progress({"type": "claims", "claims": [{"index": i, "text": claim} for i, claim in enumerate(claims)]})
             # Bound parallel network work while allowing independent claims to progress.
             semaphore = asyncio.Semaphore(4)
 
@@ -421,9 +455,12 @@ async def verify_request(body: VerifyIn):
                 async with semaphore:
                     return await assess_review(client, claim, review)
 
-            async def verify_claim(claim):
+            async def verify_claim(index, claim):
+                emit_progress({"type": "claim", "index": index, "stage": "fact_check"})
                 async with semaphore:
                     fc = await fact_check(client, claim)
+                if fc["reviews"]:
+                    emit_progress({"type": "claim", "index": index, "stage": "matching"})
                 matches = await asyncio.gather(*(check_review(claim, review) for review in fc["reviews"]))
                 assessments = [match["assessment"] for match in matches]
                 for review, match in zip(fc["reviews"], matches):
@@ -432,6 +469,7 @@ async def verify_request(body: VerifyIn):
                 fc["verdict"] = summarize_claim(assessments)
                 fc["review_conflict"] = {"SUPPORTED", "REFUTED"}.issubset(assessments)
                 if fc["verdict"] == "INSUFFICIENT":
+                    emit_progress({"type": "claim", "index": index, "stage": "web_search"})
                     async with semaphore:
                         fc["web"] = await search_web_evidence(client, claim)
                 else:
@@ -439,14 +477,17 @@ async def verify_request(body: VerifyIn):
                 fc["fact_check_verdict"] = fc["verdict"]
                 fc["verdict_source"] = "fact_check" if fc["verdict"] != "INSUFFICIENT" else "none"
                 if fc["web"].get("status") == "ok":
+                    emit_progress({"type": "claim", "index": index, "stage": "sources"})
                     sources = fc["web"]["sources"] + fc["web"].get("candidates", [])
                     assessed = await assess_candidates(fc["claim"], sources, check_source)
                     if (not fc["review_conflict"] and assessed != "INSUFFICIENT"
                             and assessed == fc["web"].get("verdict")):
                         fc["verdict"] = assessed
                         fc["verdict_source"] = "web"
+                fc["explanation"] = claim_explanation(fc)
+                emit_progress({"type": "claim", "index": index, "stage": "complete", "verdict": fc["verdict"]})
                 return fc
-            fcs = await asyncio.gather(*(verify_claim(claim) for claim in claims))
+            fcs = await asyncio.gather(*(verify_claim(i, claim) for i, claim in enumerate(claims)))
     except httpx.HTTPError as e:
         raise HTTPException(502, openai_error_message(e))
     except (KeyError, ValueError, TypeError, AttributeError):
@@ -459,6 +500,42 @@ async def verify_request(body: VerifyIn):
             "limits": active_limits(),
             "explanation": explanation,
             "fact_check_errors": any(x["error"] for x in fcs)}
+
+
+@app.post("/api/verify/stream")
+async def verify_stream(body: VerifyIn):
+    """Stream progress and the final result from a single verification run."""
+    async def events():
+        queue = asyncio.Queue()
+
+        async def run():
+            token = PROGRESS.set(queue)
+            try:
+                result = await verify(body)
+                queue.put_nowait({"type": "result", "data": result})
+            except HTTPException as exc:
+                queue.put_nowait({"type": "error", "detail": exc.detail})
+            except Exception:
+                queue.put_nowait({"type": "error", "detail": "Verification failed unexpectedly. Please try again."})
+            finally:
+                PROGRESS.reset(token)
+                queue.put_nowait(None)
+
+        task = asyncio.create_task(run())
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    event = {"type": "heartbeat"}
+                if event is None:
+                    break
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    return StreamingResponse(events(), media_type="application/x-ndjson", headers={"Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
 
 @app.get("/api/config")
